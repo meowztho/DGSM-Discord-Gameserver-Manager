@@ -59,6 +59,8 @@ def _run_child(pattern: str) -> int:
     import unittest
     suite = unittest.defaultTestLoader.discover(str(root / "tests"), pattern=pattern)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.testsRun == 0:
+        return 1
     return int(not result.wasSuccessful())
 
 
@@ -81,7 +83,7 @@ def main() -> int:
     temp_dir.mkdir()
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith("DGSM_") or key in {"DISCORD_TOKEN", "DISCORD_CHANNEL", "DISCORD_GUILD", "DOMAIN", "ADMIN_CHANNEL", "ENCRYPTION_KEY", "PYTHONPATH", "STEAMCMD_PATH"}:
+        if key.startswith("DGSM_") or key in {"DISCORD_TOKEN", "DISCORD_CHANNEL", "DISCORD_GUILD", "DISCORD_FREE_CHANNEL", "DOMAIN", "ADMIN_CHANNEL", "ENCRYPTION_KEY", "PYTHONPATH", "STEAMCMD_PATH"}:
             env.pop(key, None)
     env.update(TMP=str(temp_dir), TEMP=str(temp_dir), TMPDIR=str(temp_dir), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
     print(f"Isolated workspace: {workspace}", flush=True)

@@ -43,7 +43,7 @@ Designed as a lightweight alternative to WindowsGSM, DGSM runs entirely through 
 
 - Start / Stop / Restart / Status via buttons and slash commands
 - Optionaler `/cli` Slash-Command für Kommando-Workflow (Discord bleibt Hauptsteuerung)
-- Optional local **Desktop UI** (Windows/Linux)
+- Optional local **Desktop UI** and token-protected **Web UI** (Windows/Linux)
 - UI-only startup mode if Discord env values are missing
 - Create ZIP backups via `/createbackup`
 - Restore server data from ZIP backups via `/restorebackup`
@@ -120,7 +120,12 @@ From `v2.0.1`, releases can include both:
 - full source code (as before)
 - prebuilt Windows package in `dist/DGSM/`
 
-Version-specific changelogs are stored in [`docs/releases/`](docs/releases/).
+Version-specific changelogs are stored in [`docs/releases/`](docs/releases/); a
+consolidated overview is in [`CHANGELOG.md`](CHANGELOG.md).
+The release version lives in `src/version.py` (`__version__`). A release tag must
+be `v<version>` (for example `v2.0.7`) and
+`docs/releases/RELEASE_NOTES_v<version>.md` must exist; the Windows release
+workflow checks both before it builds.
 
 Start prebuilt version with:
 
@@ -135,6 +140,7 @@ Runtime paths used by DGSM:
 - `src/.env`
 - `src/server_config.json`
 - `src/server_pids.json`
+- `src/web_ui_token.txt` (generated Web UI access token)
 - `src/plugin_templates/`
 - `src/steam/`
 - `src/steam/steamcmd.exe` (Windows) or `src/steam/steamcmd.sh` (Linux)
@@ -254,7 +260,7 @@ DGSM includes a local desktop control window for Windows and Linux (PySide6 requ
 - Settings changed in desktop UI are pushed to Discord status panel refresh
 - Unsaved setting edits stay in the form until you press `SAVE CFG`
 - Linux note: a graphical display/session is required for the UI window (headless servers can use Discord-only mode).
-- Browser UI note: the web server rejects non-local-network clients and is disabled by default.
+- Browser UI note: the web server is disabled by default, rejects non-local-network clients, and requires an access token.
 
 Dependency note:
 
@@ -272,6 +278,7 @@ DGSM_WEB_UI_ENABLED=false
 DGSM_WEB_UI_HOST=127.0.0.1
 DGSM_WEB_UI_PORT=8765
 DGSM_WEB_UI_LOCAL_NETWORK_ONLY=true
+DGSM_WEB_UI_TOKEN=
 ```
 
 Set it to `false` to disable the desktop window.
@@ -290,6 +297,17 @@ DGSM_WEB_UI_HOST=0.0.0.0
 
 The request filter still allows only loopback, private LAN, and link-local client IPs by default.
 Set `DGSM_WEB_UI_LOCAL_NETWORK_ONLY=false` to disable that client-IP filter.
+
+The browser UI requires an access token for every `/api/*` request and every POST.
+DGSM uses `DGSM_WEB_UI_TOKEN` when it is set and non-empty; otherwise it generates
+a per-process token and writes it to `web_ui_token.txt` in the runtime directory
+(`src/` in a source checkout). If that file cannot be written, the generated token
+is valid for the current process only. The page asks for the token on first use,
+keeps it in `sessionStorage`, and retries once after an HTTP 401. Scripts send
+`Authorization: Bearer <token>` or `X-DGSM-Token: <token>`; missing or wrong
+tokens get HTTP 401 with `WWW-Authenticate: Bearer`. Only `/`, `/index.html` and
+`/logo.png` are public. Keep the token file out of version control and never paste
+the token into logs or issues.
 
 Optional: hide the separate console window while desktop UI is open:
 
@@ -357,10 +375,19 @@ build.bat
 
 The script:
 
+- checks the Python interpreter, reads the release version from `src/version.py`
+  and prints `[BUILD] Version: <x>`; it stops with an error when the version is
+  missing or unreadable
 - builds `dist/DGSM/DGSM.exe` with PyInstaller
 - embeds `src/Logo.ico` as executable icon
 - keeps runtime path logic aligned with `src/`
 - ensures required runtime folders exist (`src/steam/GSM/servers`, `src/plugin_templates`)
+
+The Windows release workflow (`.github/workflows/build.yml`) runs on `v*.*.*` tag
+pushes and manual dispatch. On a tag push it checks that the tag equals `v` +
+`src/version.py` and that `docs/releases/RELEASE_NOTES_v<version>.md` exists,
+then runs `tests/run_isolated.py` on Python 3.12, builds with `build.bat`, and
+uploads `dist/DGSM/` as the `DGSM` artifact.
 
 ---
 

@@ -2,6 +2,7 @@ import asyncio
 import glob
 import logging
 import os
+import re
 import shutil
 import tarfile
 import time as time_lib
@@ -17,7 +18,7 @@ from custom_install import is_steam_app_id, run_custom_install
 import paths  # wichtig: Modul importieren, nicht einzelne Variablen
 from platform_utils import is_windows, is_linux, normalize_user_path, executable_path_variants
 from runtime_status import (
-    begin_operation, end_operation_success, end_operation_failed, get_operation_status,
+    begin_operation, end_operation_success, end_operation_failed,
     server_operation, ServerOperationBusy, drain_task,
 )
 from template_utils import normalize_steam_update_args
@@ -294,21 +295,18 @@ def _install_looks_good(server_name: str, install_dir: str) -> bool:
         return False
 
 
-def is_update_running(server_name: str) -> bool:
-    state, label = get_operation_status(server_name)
-    return state == "busy" and label == "update"
-
-
 def _output_has_success_marker(output: str) -> bool:
     low = output.lower()
     return "success! app '" in low and "fully installed" in low
 
 
-def _is_known_fatal_update_state(output: str) -> bool:
-    low = output.lower()
-    if "state is 0x606" in low:
-        return True
-    return ("error! app '" in low) and ("after update job" in low)
+def _steamcmd_update_failure(output: str) -> Optional[str]:
+    # Steam's installed-state flags are not evidence of another running job.
+    match = re.search(
+        r"Error! App '\d+' state is 0x[0-9a-f]+ after update job\.",
+        output, re.IGNORECASE,
+    )
+    return f"SteamCMD-Update fehlgeschlagen: {match.group()}" if match else None
 
 
 def _linux_steamcmd_dependency_hint(output: str) -> Optional[str]:
@@ -477,11 +475,9 @@ async def _run_update(server_name: str) -> Tuple[bool, str]:
         logging.info(f"[STEAMCMD] {server_name} - Dauer: {duration:.2f}s\nOutput:\n{output}")
 
         if returncode != 0:
-            if _is_known_fatal_update_state(output):
-                fail_reason = (
-                    "SteamCMD meldet blockierten/parallelen Update-Job "
-                    "(z. B. state 0x606). Bitte später erneut versuchen."
-                )
+            update_failure = _steamcmd_update_failure(output)
+            if update_failure:
+                fail_reason = update_failure
                 return False, fail_reason
 
             dep_hint = _linux_steamcmd_dependency_hint(output)
@@ -581,11 +577,9 @@ async def _run_update_with_credentials(server_name: str, username: str, password
         logging.info(f"[STEAMCMD] {server_name} - Dauer: {duration:.2f}s\nOutput:\n{output}")
 
         if returncode != 0:
-            if _is_known_fatal_update_state(output):
-                fail_reason = (
-                    "SteamCMD meldet blockierten/parallelen Update-Job "
-                    "(z. B. state 0x606). Bitte später erneut versuchen."
-                )
+            update_failure = _steamcmd_update_failure(output)
+            if update_failure:
+                fail_reason = update_failure
                 return False, fail_reason
 
             dep_hint = _linux_steamcmd_dependency_hint(output)

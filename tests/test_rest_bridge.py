@@ -1,5 +1,6 @@
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -95,8 +96,13 @@ class RestBridgeTests(unittest.IsolatedAsyncioTestCase):
         first = _config()
         second = _config()
         second["parameters"] = ["-AdminPassword=changed"]
-        self.assertNotEqual(
+        first_signature = rest_bridge._cache_config_signature(first["rest_api"], first)
+        self.assertEqual(
+            first_signature,
             rest_bridge._cache_config_signature(first["rest_api"], first),
+        )
+        self.assertNotEqual(
+            first_signature,
             rest_bridge._cache_config_signature(second["rest_api"], second),
         )
 
@@ -146,13 +152,22 @@ class RestBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "sections": {"metrics": {"currentplayernum": 99, "maxplayernum": 99}},
                 }
             },
+            {
+                "rest": {
+                    "enabled": True,
+                    "available": False,
+                    "sections": {"metrics": {"currentplayernum": 99, "maxplayernum": 99}},
+                }
+            },
         ]
         self.assertEqual("3/32 | 1 API", desktop_ui._api_player_metric(rows))
 
     def test_resource_process_scan_is_cached_for_two_seconds(self):
-        desktop_ui._METRICS_CACHE = {}
-        desktop_ui._METRICS_CACHE_TS = 0.0
+        clock = {"now": desktop_ui._APP_STARTED_TS + 100.0}
         with (
+            patch.object(desktop_ui, "_METRICS_CACHE", {}),
+            patch.object(desktop_ui, "_METRICS_CACHE_TS", 0.0),
+            patch.object(desktop_ui.time, "time", side_effect=lambda: clock["now"]),
             patch("desktop_ui._collect_server_process_metrics", return_value={}) as server_scan,
             patch(
                 "desktop_ui._collect_bot_process_metrics",
@@ -160,8 +175,12 @@ class RestBridgeTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             desktop_ui._collect_system_metrics([])
+            clock["now"] += 1.0
             desktop_ui._collect_system_metrics([])
-        server_scan.assert_called_once()
+            self.assertEqual(1, server_scan.call_count, "scan inside the 2s window should hit cache")
+            clock["now"] += 3.0
+            desktop_ui._collect_system_metrics([])
+        self.assertEqual(2, server_scan.call_count, "scan after the 2s window should refresh")
 
     def test_generic_player_aliases_are_counted_once_per_server(self):
         for current in ("players", "player_count", "current_players", "online_players"):
@@ -180,6 +199,83 @@ class RestBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("0/32 | 1 API", desktop_ui._api_player_metric(rows))
         del rows[0]["rest"]["sections"]["metrics"]["currentplayernum"]
         self.assertEqual("2/32 | 1 API", desktop_ui._api_player_metric(rows))
+
+    async def test_collect_snapshot_returns_positive_sections_summary_and_cache_refresh(self):
+        config = _config()
+        config["rest_api"].update({
+            "endpoints": {"metrics": "/v1/api/metrics", "info": "/v1/api/info"},
+            "poll": ["metrics", "info"],
+            "cache_seconds": 60,
+        })
+        clock = {"now": 1000.0}
+        requests = []
+
+        def fake_get(url, headers, timeout):
+            requests.append((url, dict(headers), timeout))
+            if url.endswith("/v1/api/metrics"):
+                return {"currentplayernum": 3, "maxplayernum": 32, "serverfps": 60, "uptime": 120}
+            return {"version": "1.2.3"}
+
+        rest_bridge._CACHE.clear()
+        self.addCleanup(rest_bridge._CACHE.clear)
+        with patch.object(rest_bridge, "_http_get_json", side_effect=fake_get), \
+             patch.object(rest_bridge.time, "time", side_effect=lambda: clock["now"]):
+            first = await rest_bridge.collect_rest_snapshot("alpha", config, True)
+            clock["now"] = 1001.0
+            cached = await rest_bridge.collect_rest_snapshot("alpha", config, True)
+            requests_after_cache_hit = len(requests)
+            clock["now"] = 1061.0
+            refreshed = await rest_bridge.collect_rest_snapshot("alpha", config, True)
+
+        self.assertTrue(first["available"])
+        self.assertEqual("ok", first["status"])
+        self.assertEqual({
+            "metrics": {"currentplayernum": 3, "maxplayernum": 32, "serverfps": 60, "uptime": 120},
+            "info": {"version": "1.2.3"},
+        }, first["sections"])
+        self.assertEqual({}, first["errors"])
+        self.assertEqual(
+            ["players: 3/32", "fps: 60", "uptime: 120s", "version: 1.2.3"],
+            first["summary"],
+        )
+        self.assertEqual(1000, first["updated_at"])
+        self.assertEqual(first, cached)
+        self.assertEqual(2, requests_after_cache_hit, "cache hit must not fetch endpoints again")
+        self.assertEqual(
+            [
+                "http://127.0.0.1:8212/v1/api/metrics",
+                "http://127.0.0.1:8212/v1/api/info",
+            ],
+            [request[0] for request in requests[:2]],
+        )
+        self.assertEqual("Basic YWRtaW46c2VjcmV0", requests[0][1]["Authorization"])
+        self.assertEqual(2, requests[0][2])
+        self.assertEqual(1061, refreshed["updated_at"])
+        self.assertEqual(4, len(requests), "expired cache must fetch endpoints again")
+
+    async def test_collect_snapshot_marks_partial_and_polls_when_stopped(self):
+        config = _config()
+        config["rest_api"].update({
+            "endpoints": {"metrics": "/v1/api/metrics", "info": "/v1/api/info"},
+            "poll": ["metrics", "info"],
+            "poll_when_stopped": True,
+        })
+
+        def fake_get(url, headers, timeout):
+            if url.endswith("/v1/api/metrics"):
+                return {"currentplayernum": 1, "maxplayernum": 8}
+            raise urllib.error.URLError("connection refused")
+
+        rest_bridge._CACHE.clear()
+        self.addCleanup(rest_bridge._CACHE.clear)
+        with patch.object(rest_bridge, "_http_get_json", side_effect=fake_get):
+            snapshot = await rest_bridge.collect_rest_snapshot("alpha", config, False)
+
+        self.assertTrue(snapshot["available"])
+        self.assertEqual("partial", snapshot["status"])
+        self.assertEqual({"metrics": {"currentplayernum": 1, "maxplayernum": 8}}, snapshot["sections"])
+        self.assertEqual({"info": "connection refused"}, snapshot["errors"])
+        self.assertEqual(["players: 1/8"], snapshot["summary"])
 
 
 if __name__ == "__main__":

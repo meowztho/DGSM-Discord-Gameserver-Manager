@@ -28,6 +28,12 @@ if errorlevel 1 (
 )
 echo [BUILD] Interpreter: %PY_CMD%
 
+%PY_CMD% -c "import sys;sys.path.insert(0,r'%SRC%');import version;print('[BUILD] Version: '+version.__version__)"
+if errorlevel 1 (
+  echo [ERROR] Could not read the version from "%SRC%\version.py".
+  exit /b 1
+)
+
 if not exist "%APP_MAIN%" (
   echo [ERROR] Missing entry file: %APP_MAIN%
   exit /b 1

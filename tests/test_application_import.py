@@ -23,3 +23,22 @@ class ApplicationImportTests(unittest.TestCase):
         self.assertIsNone(main._monitor_task)
         self.assertFalse(main._desktop_ui_started)
         self.assertFalse(main._web_ui_started)
+
+    def test_admin_commands_and_event_registrations_are_not_stripped(self):
+        context = importlib.import_module("context")
+        importlib.import_module("commands")
+        with patch("signal.signal"):
+            main = importlib.import_module("Main")
+        registered = {command.name: command for command in context.bot.pending_application_commands}
+        admin_commands = {
+            "diag", "createtemplate", "importwgsm", "addserver", "updateserver",
+            "removeserver", "createbackup", "restorebackup", "showserverconfig",
+            "logs", "cli",
+        }
+        for name in sorted(admin_commands):
+            with self.subTest(command=name):
+                command = registered.get(name)
+                self.assertIsNotNone(command, f"command {name} is not registered")
+                self.assertTrue(command.checks, f"command {name} lost its Admin role check")
+        self.assertIs(main.bot.on_ready, main.on_ready)
+        self.assertTrue(hasattr(main.daily_update, "coro"), "daily_update must remain a tasks.Loop")

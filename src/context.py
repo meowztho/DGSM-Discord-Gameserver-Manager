@@ -2,32 +2,15 @@
 import sys
 import logging
 import socket
+from logging.handlers import RotatingFileHandler
 from dotenv import load_dotenv, find_dotenv
 import discord
 from discord.ext import commands
 
-
-def _runtime_base_dir() -> str:
-    if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        candidates = [
-            os.path.join(exe_dir, "src"),
-            os.path.join(os.path.dirname(exe_dir), "src"),
-            os.path.join(os.path.dirname(os.path.dirname(exe_dir)), "src"),
-            os.path.join(os.getcwd(), "src"),
-            exe_dir,
-        ]
-        for candidate in candidates:
-            try:
-                if os.path.isdir(candidate):
-                    return os.path.abspath(candidate)
-            except Exception:
-                continue
-        return os.path.abspath(exe_dir)
-    return os.path.dirname(os.path.abspath(__file__))
+from app_paths import runtime_base_dir
 
 
-_RUNTIME_BASE = _runtime_base_dir()
+_RUNTIME_BASE = runtime_base_dir()
 _ENV_PATH = os.path.join(_RUNTIME_BASE, ".env")
 
 # 1) .env zuerst laden - bevorzugt aus Runtime-Base (src)
@@ -35,12 +18,17 @@ load_dotenv(_ENV_PATH if os.path.isfile(_ENV_PATH) else find_dotenv())
 
 from security import ensure_env_values  # nach load_dotenv importieren!
 
-# Logging
+# Logging (bounded: 10 MB per file, five rotations, so bot.log cannot grow forever)
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] %(levelname)s: %(message)s",
     handlers=[
-        logging.FileHandler(os.path.join(_RUNTIME_BASE, "bot.log"), encoding="utf-8"),
+        RotatingFileHandler(
+            os.path.join(_RUNTIME_BASE, "bot.log"),
+            maxBytes=10 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        ),
         logging.StreamHandler(sys.stdout),
     ],
 )

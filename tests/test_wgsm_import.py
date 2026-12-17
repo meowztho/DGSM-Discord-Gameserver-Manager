@@ -112,7 +112,13 @@ class WindowsGsmImportTests(unittest.TestCase):
             self.assertEqual("review_required", report["compatibility"])
             self.assertTrue(config["app_id"].startswith("wgsm_"))
             self.assertFalse(config["auto_update"])
-            self.assertIn("not executed", (template / "install.py").read_text(encoding="utf-8"))
+            install_path = template / "install.py"
+            install_source = install_path.read_text(encoding="utf-8")
+            self.assertIn("not executed", install_source)
+            namespace = {}
+            exec(compile(install_source, str(install_path), "exec"), namespace)
+            with self.assertRaisesRegex(RuntimeError, "not executed"):
+                namespace["install"](None, None)
 
     def test_reads_plugin_zip_and_rejects_local_source_for_remote_surfaces(self):
         with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as templates_dir:
@@ -151,6 +157,13 @@ class WindowsGsmImportTests(unittest.TestCase):
         with patch("wgsm_import.socket.getaddrinfo", return_value=private_result):
             with self.assertRaises(WgsmImportError):
                 _validate_public_https_url("https://localhost/plugin.cs")
+
+    def test_accepts_public_https_url(self):
+        public_result = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patch("wgsm_import.socket.getaddrinfo", return_value=public_result):
+            parsed = _validate_public_https_url("https://example.com/plugin.cs")
+        self.assertEqual("https", parsed.scheme)
+        self.assertEqual("example.com", parsed.hostname)
 
 
 if __name__ == "__main__":

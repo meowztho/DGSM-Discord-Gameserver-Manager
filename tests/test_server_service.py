@@ -261,7 +261,9 @@ class ServerServiceTests(unittest.IsolatedAsyncioTestCase):
             "server_service": self.service, "_feedback": mock.Mock(), "_safe_refresh_discord_panel": mock.AsyncMock(),
             "notify_external_refresh": mock.Mock(),
         })
-        web = adapter_functions("web_ui.py", {"_handle_add_server"}, {"dui": types.SimpleNamespace(**desktop)})
+        web = adapter_functions("web_ui.py", {"_handle_add_server"}, {
+            "dui": types.SimpleNamespace(**desktop, add_server_action=desktop["_add_server_action"]),
+        })
         await command["add_server"](None, "Discord", "Game", None)
         self.assertTrue((await desktop["_add_server_action"]("Desktop", "Game"))[0])
         self.assertTrue((await web["_handle_add_server"]({"name": "Web", "template_name": "Game"}))[0])
@@ -287,7 +289,9 @@ class ServerServiceTests(unittest.IsolatedAsyncioTestCase):
             "server_service": self.service, "_feedback": mock.Mock(), "_safe_refresh_discord_panel": mock.AsyncMock(),
             "notify_external_refresh": mock.Mock(),
         })
-        web = adapter_functions("web_ui.py", {"_handle_action"}, {"dui": types.SimpleNamespace(**desktop)})
+        web = adapter_functions("web_ui.py", {"_handle_action"}, {
+            "dui": types.SimpleNamespace(**desktop, restore_backup_action=desktop["_restore_backup_action"]),
+        })
         await command["restore_backup"](None, "S", archive.name, True)
         desktop_result = await desktop["_restore_backup_action"]("S", archive.name, True)
         web_result = await web["_handle_action"]({"name": "S", "action": "restore", "backup_file": archive.name, "overwrite": True})

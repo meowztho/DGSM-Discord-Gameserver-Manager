@@ -105,9 +105,27 @@ class LifecycleSafetyTests(unittest.IsolatedAsyncioTestCase):
         install.assert_not_awaited()
         self.spawn.assert_not_called()
 
+    async def test_steamcmd_state_error_is_not_a_parallel_update(self):
+        for state in ("0x6", "0x606"):
+            error = f"Error! App '2394010' state is {state} after update job."
+            runner = AsyncMock(return_value=(6, b"Starting SteamCMD...\n", error.encode()))
+            with patch.object(steam, "get_config_value",
+                              side_effect=lambda n, k: "2394010" if k == "app_id" else None), \
+                 patch.object(steam, "_resolve_steamcmd", return_value=("steamcmd.exe", str(self.root))), \
+                 patch.object(steam, "_run_steamcmd", runner):
+                for update, args in ((steam.run_update, ()),
+                                     (steam.run_update_with_credentials, ("user", "password"))):
+                    self.assertEqual(await update("test", *args),
+                                     (False, f"SteamCMD-Update fehlgeschlagen: {error}"))
+            self.assertEqual(runner.await_count, 2)
+
     async def test_untracked_related_process_also_blocks_update(self):
-        with patch.object(manager, "_list_server_related_processes", return_value=[self.proc]):
-            self.assertFalse((await steam.run_update("test"))[0])
+        with patch.object(manager, "_list_server_related_processes", return_value=[self.proc]), \
+             patch.object(steam, "run_custom_install", new=AsyncMock(return_value=(True, "installed"))) as install:
+            ok, message = await steam.run_update("test")
+        self.assertFalse(ok)
+        self.assertIn("Server läuft", message)
+        install.assert_not_awaited()
 
     async def test_update_blocks_start_stop_and_second_update(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -115,12 +133,14 @@ class LifecycleSafetyTests(unittest.IsolatedAsyncioTestCase):
             entered.set()
             await release.wait()
             return True, "installed"
-        with patch.object(steam, "run_custom_install", side_effect=install):
+        with patch.object(steam, "run_custom_install", side_effect=install), \
+             patch.object(manager, "_stop_server", new=AsyncMock(return_value=True)) as stop_impl:
             task = asyncio.create_task(steam.run_update("test"))
             await entered.wait()
             try:
                 self.assertFalse(await manager.start_server("test"))
                 self.assertFalse(await manager.stop_server("test"))
+                stop_impl.assert_not_awaited()
                 self.assertFalse((await steam.run_update("test"))[0])
                 self.assertEqual("busy", status.get_operation_status("test")[0])
                 self.spawn.assert_not_called()
@@ -139,13 +159,15 @@ class LifecycleSafetyTests(unittest.IsolatedAsyncioTestCase):
                 entered.set()
                 await release.wait()
             return True, "installed"
-        with patch.object(steam, "run_custom_install", side_effect=install):
+        with patch.object(steam, "run_custom_install", side_effect=install), \
+             patch.object(manager, "_stop_server", new=AsyncMock(return_value=True)) as stop_impl:
             first = asyncio.create_task(steam.run_update("test"))
             await entered.wait()
             try:
                 self.assertFalse((await steam.run_update("alias"))[0])
                 self.assertFalse(await manager.start_server("alias"))
                 self.assertFalse(await manager.stop_server("alias"))
+                stop_impl.assert_not_awaited()
                 self.assertEqual([("test", str(self.root))], calls)
             finally:
                 release.set()
@@ -250,8 +272,10 @@ class LifecycleSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_automatic_update_preserves_existing_start_policy(self):
         manager.SERVER_CONFIGS["test"]["auto_update"] = True
-        with patch.object(steam, "run_custom_install", new=AsyncMock(return_value=(False, "failed"))):
+        installer = AsyncMock(return_value=(False, "failed"))
+        with patch.object(steam, "run_custom_install", new=installer):
             self.assertTrue(await manager.start_server("test"))
+        installer.assert_awaited_once()
         self.spawn.assert_called_once()
 
     async def test_schedule_cannot_bypass_other_owner(self):
@@ -263,9 +287,16 @@ class LifecycleSafetyTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(owner())
         await entered.wait()
         try:
-            with patch.object(manager, "stop_server", new_callable=AsyncMock) as stop:
+            real_operation = manager.server_operation
+            attempted = []
+            def tracking_operation(name):
+                attempted.append(name)
+                return real_operation(name)
+            with patch.object(manager, "server_operation", side_effect=tracking_operation), \
+                 patch.object(manager, "stop_server", new_callable=AsyncMock) as stop:
                 await manager._scheduled_stop("test", {"restart_after_stop": True})
                 stop.assert_not_awaited()
+            self.assertEqual(["test"], attempted)
             self.assertNotIn("test", manager.daily_stopped_servers)
             self.spawn.assert_not_called()
         finally:
@@ -274,9 +305,10 @@ class LifecycleSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_scheduled_stop_never_updates_or_restarts(self):
         manager.server_processes["test"] = self.proc
-        with patch.object(manager, "stop_server", new=AsyncMock(return_value=False)), \
+        with patch.object(manager, "stop_server", new=AsyncMock(return_value=False)) as stop, \
              patch.object(manager, "auto_update_if_enabled", new_callable=AsyncMock) as update:
             await manager._scheduled_stop("test", {"restart_after_stop": True})
+            stop.assert_awaited_once_with("test")
             update.assert_not_awaited()
         self.assertNotIn("test", manager.daily_stopped_servers)
 
@@ -360,6 +392,19 @@ class LifecycleSafetyTests(unittest.IsolatedAsyncioTestCase):
             lookup.assert_not_called()
         replacement.terminate.assert_not_called()
         replacement.kill.assert_not_called()
+        self.assertNotIn("test", manager.server_processes)
+        manager.save_pids.assert_called_once()
+
+    async def test_stop_running_server_terminates_and_clears_tracking(self):
+        manager.server_processes["test"] = self.proc
+        with patch.object(manager, "is_windows", return_value=False), \
+             patch.object(manager, "_wait_gone", new=AsyncMock(return_value=True)) as wait_gone, \
+             patch.object(asyncio, "sleep", new_callable=AsyncMock):
+            self.assertTrue(await manager.stop_server("test"))
+        self.proc.terminate.assert_called_once()
+        wait_gone.assert_awaited_once_with(self.proc, timeout=10)
+        self.assertNotIn("test", manager.server_processes)
+        manager.save_pids.assert_called_once()
 
     async def test_taskkill_does_not_touch_expired_process_identity(self):
         self.proc.running = False

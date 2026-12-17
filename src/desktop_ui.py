@@ -7,19 +7,20 @@ import os
 import sqlite3
 import threading
 import time
-from collections import deque
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
+from app_paths import runtime_base_dir
 from config_store import DB_PATH, PLUGIN_TEMPLATES_DIR
 from db import write_action_log
 from paths import SERVER_CONFIGS, SERVER_PATHS, load_server_configs, load_server_paths
 from runtime_status import drain_task, get_operation_status
 from server_manager import server_processes, start_server, stop_server, restart_server
 from steam_integration import run_update
-from cli_commands import execute_cli_command
 from template_utils import current_os_executable_key, format_parameters
 import server_service
 from rest_bridge import collect_rest_snapshot
+import ui_runtime
+from ui_runtime import live_log_lines as _LIVE_LOG_LINES
 from wgsm_import import format_import_summary, import_wgsm_plugin
 
 try:
@@ -58,18 +59,15 @@ except Exception:
 
 
 _LOOP: Optional[asyncio.AbstractEventLoop] = None
-_REFRESH_CALLBACK: Optional[Callable[[], Awaitable[None]]] = None
 _START_LOCK = threading.Lock()
 _STARTED = False
 _CONSOLE_HIDDEN = False
-_LOG_HANDLER_INSTALLED = False
 
 _QT_APP = None
 _QT_WINDOW = None
 _QT_PUMP_TASK: Optional[asyncio.Task] = None
 
 _ACTION_FEEDBACK: Dict[str, Dict[str, str | int]] = {}
-_LIVE_LOG_LINES: deque[str] = deque(maxlen=1200)
 _APP_STARTED_TS = time.time()
 _PROC_NET_SAMPLE: Dict[int, Tuple[int, int]] = {}
 _PROC_NET_SAMPLE_TS = 0.0
@@ -106,15 +104,6 @@ _THEME = {
 }
 
 
-class _UiLogHandler(logging.Handler):
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            line = self.format(record)
-        except Exception:
-            line = str(record.getMessage())
-        _LIVE_LOG_LINES.append(line)
-
-
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -127,20 +116,7 @@ def _clean(msg: str, limit: int = 220) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "..."
 
 
-def _find_logo_file() -> Optional[str]:
-    base = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(base, "Logo.png"),
-        os.path.join(base, "logo.png"),
-        os.path.join(base, "..", "docs", "Logo.png"),
-        os.path.join(base, "..", "docs", "logo.png"),
-        os.path.join(base, "docs", "images", "Logo.png"),
-        os.path.join(base, "docs", "images", "logo.png"),
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    return None
+_find_logo_file = ui_runtime.find_logo_file
 
 
 def _find_logo_icon_file() -> Optional[str]:
@@ -337,10 +313,6 @@ def _running_server_roots_by_name(rows: Optional[List[Dict[str, object]]] = None
     return roots
 
 
-def _running_server_roots(rows: Optional[List[Dict[str, object]]] = None) -> List[str]:
-    return list(dict.fromkeys(_running_server_roots_by_name(rows).values()))
-
-
 def _collect_server_process_metrics(scope_roots: Dict[str, str]) -> Dict[str, Dict[str, object]]:
     """Collect one bounded process snapshot and attribute it to running servers."""
     global _PROC_NET_SAMPLE, _PROC_NET_SAMPLE_TS, _PROC_CPU_SAMPLE, _PROC_CPU_SAMPLE_TS
@@ -427,17 +399,6 @@ def _collect_server_process_metrics(scope_roots: Dict[str, str]) -> Dict[str, Di
     _PROC_NET_SAMPLE = current
     _PROC_NET_SAMPLE_TS = now
     return resources
-
-
-def _collect_scoped_process_metrics(scope_roots: List[str]) -> Tuple[float, int, float, float]:
-    resources = _collect_server_process_metrics({"servers": root for root in scope_roots})
-    values = resources.get("servers", {})
-    return (
-        float(values.get("cpu", 0.0) or 0.0),
-        int(values.get("rss", 0) or 0),
-        float(values.get("write_bps", 0.0) or 0.0),
-        float(values.get("read_bps", 0.0) or 0.0),
-    )
 
 
 def _collect_bot_process_metrics() -> Dict[str, object]:
@@ -568,28 +529,10 @@ def _collect_system_metrics(rows: Optional[List[Dict[str, object]]] = None) -> D
 
 
 def _bootstrap_log_lines() -> None:
-    if _LIVE_LOG_LINES:
-        return
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.log")
-    if not os.path.isfile(path):
-        return
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as handle:
-            lines = handle.readlines()[-260:]
-        for line in lines:
-            _LIVE_LOG_LINES.append(line.rstrip("\r\n"))
-    except Exception:
-        logging.exception("Desktop UI: could not bootstrap bot.log history")
+    ui_runtime.bootstrap_log_lines(runtime_base_dir())
 
 
-def _install_live_log_handler() -> None:
-    global _LOG_HANDLER_INSTALLED
-    if _LOG_HANDLER_INSTALLED:
-        return
-    handler = _UiLogHandler(level=logging.INFO)
-    handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s"))
-    logging.getLogger().addHandler(handler)
-    _LOG_HANDLER_INSTALLED = True
+_install_live_log_handler = ui_runtime.install_live_log_handler
 
 
 def _hide_console_window() -> None:
@@ -684,30 +627,9 @@ def _settings_for(name: str) -> Dict[str, str | bool]:
     }
 
 
-async def _refresh_discord_panel() -> None:
-    if _REFRESH_CALLBACK is None:
-        return
-    try:
-        await _REFRESH_CALLBACK()
-    except Exception:
-        logging.exception("Desktop UI: Discord refresh callback failed")
-
-
-async def _safe_refresh_discord_panel(timeout: float = 8.0) -> None:
-    try:
-        await asyncio.wait_for(_refresh_discord_panel(), timeout=timeout)
-    except asyncio.TimeoutError:
-        logging.warning("Desktop UI: Discord refresh timeout after %.1fs", timeout)
-    except Exception:
-        logging.exception("Desktop UI: Discord refresh failed")
-
-
-def _schedule_discord_refresh() -> None:
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_safe_refresh_discord_panel())
-    except Exception:
-        pass
+_refresh_discord_panel = ui_runtime.refresh_discord_panel
+_safe_refresh_discord_panel = ui_runtime.safe_refresh_discord_panel
+_schedule_discord_refresh = ui_runtime.schedule_discord_refresh
 
 
 def notify_external_refresh(reason: str = "") -> None:
@@ -854,11 +776,7 @@ async def _run_action(name: str, action: str) -> Tuple[bool, str]:
         _schedule_discord_refresh()
 
 
-async def _run_cli_user_command(command_line: str) -> Tuple[bool, str]:
-    result = await execute_cli_command(command_line, source="desktop-ui")
-    if result.refresh:
-        await _safe_refresh_discord_panel()
-    return result.ok, result.message
+_run_cli_user_command = ui_runtime.run_cli_user_command
 
 
 async def _admin_progress(label: str) -> None:
@@ -947,6 +865,22 @@ async def _restore_backup_action(name: str, backup_file: str, overwrite: bool = 
 
 async def _remove_server_action(name: str, backup_before_delete: bool = True) -> Tuple[bool, str]:
     return await _admin_result(name, server_service.remove_server(name.strip(), backup_before_delete, progress=_admin_progress))
+
+
+# Public adapter surface for other local UIs (web_ui); internals stay private to desktop_ui.
+collect_servers = _collect_servers
+collect_system_metrics = _collect_system_metrics
+collect_history = _collect_history
+list_templates = _list_templates
+list_backup_files = _list_backup_files
+run_action = _run_action
+save_settings = _save_settings
+create_template_action = _create_template_action
+import_wgsm_plugin_action = _import_wgsm_plugin_action
+add_server_action = _add_server_action
+create_backup_action = _create_backup_action
+restore_backup_action = _restore_backup_action
+remove_server_action = _remove_server_action
 
 
 def _build_qss() -> str:
@@ -2487,7 +2421,7 @@ def start_desktop_ui(
     loop: asyncio.AbstractEventLoop,
     refresh_callback: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> bool:
-    global _LOOP, _REFRESH_CALLBACK, _STARTED
+    global _LOOP, _STARTED
 
     if not _env_bool("DGSM_DESKTOP_UI_ENABLED", True):
         logging.info("[DESKTOP-UI] disabled via DGSM_DESKTOP_UI_ENABLED")
@@ -2502,7 +2436,7 @@ def start_desktop_ui(
 
         _LOOP = loop
         if refresh_callback is not None:
-            _REFRESH_CALLBACK = refresh_callback
+            ui_runtime.set_refresh_callback(refresh_callback)
 
         _bootstrap_log_lines()
         _install_live_log_handler()

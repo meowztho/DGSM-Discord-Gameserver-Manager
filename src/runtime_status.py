@@ -122,8 +122,3 @@ def get_operation_status(server_name: str) -> Tuple[Optional[str], Optional[str]
         state["failed_msg"] = ""
 
     return None, None
-
-
-def clear_server_status(server_name: str) -> None:
-    _STATUS.pop(server_name, None)
-
